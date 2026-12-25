@@ -193,3 +193,42 @@ func TestVerifierRejectsOversizedBody(t *testing.T) {
 	}
 	_ = rfc9421.DefaultMaxClockSkew
 }
+
+// A sender chooses these headers, and they are read before any signature is
+// checked. The request has to get an answer and must not end the handler.
+func TestMalformedSignatureHeadersAreRejected(t *testing.T) {
+	pubA, _ := newKey(t)
+	trusted := resolve.NewStatic()
+	trusted.Add(didA, pubA)
+	gw := httptest.NewServer(verify.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("a malformed request reached the upstream")
+	}), verify.Options{Resolver: trusted}))
+	defer gw.Close()
+
+	const input, signature = `sig1=("@method");keyid="` + didA + `#key-1"`, `sig1=:AQID:`
+	for _, tt := range []struct{ name, input, signature string }{
+		{"lone colon in Signature", input, `sig1=:`},
+		{"lone colon in a second Signature", input, `sig1=:AQID:, sig2=:`},
+		{"lone quote in keyid", `sig1=();keyid="`, signature},
+		{"lone quote in nonce", input + `;nonce="`, signature},
+		{"semicolon in a quoted keyid", `sig1=("@method");keyid=";k"`, signature},
+		{"component named twice", `sig1=("@method" "@method");keyid="` + didA + `#key-1"`, signature},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, gw.URL+"/mcp", strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Signature-Input", tt.input)
+			req.Header.Set("Signature", tt.signature)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("no answer: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+		})
+	}
+}
