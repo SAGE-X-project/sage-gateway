@@ -19,6 +19,8 @@ locally and register its address as the MCP server.
    claude mcp add --transport http tools http://127.0.0.1:8080/mcp
    ```
 
+   Use `127.0.0.1` or `localhost`; the gateway refuses other names.
+
 3. On the server side, the operator runs `sage-gateway serve` in front of
    the MCP server as `did:sage:ethereum:0x2222…`, with a network file that
    names the same registry. If `SAGE_TRUSTED_AGENTS` is set there, it has to

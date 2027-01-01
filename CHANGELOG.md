@@ -29,13 +29,32 @@
   - Plain HTTP is taken from the same computer only. `client` listens on a
     loopback address only.
   - The log has what an unverified sender says about itself only in fields marked
-    `unverified`.
+    `unverified`. That includes the lines of the HTTP server.
+  - `client` takes requests only for `localhost` or a loopback address with its own
+    port, and none of a web page: it checks `Host`, `Origin` and `Sec-Fetch-Site`
+    and answers 403. It does not pass on informational answers (1xx).
+  - The upstream never gets headers about the connection (`Connection`, `Upgrade`,
+    `TE` and the like), nor a second spelling of `X-SAGE-DID` or
+    `X-SAGE-Verified-DID`.
+  - A path with a `..` segment is answered with 400.
+  - `serve` takes a request with `Content-Encoding` only if the signature covers
+    it. `client` does not send one (415), because its signature does not cover the
+    header. An answer with one is a failure (502) in both modes.
+  - The number of connections, the bytes of all bodies held at the same time and
+    the time for the upstream are limited. When there is no room for a large body,
+    the answer is 503 with `Retry-After`. There is no HTTP/2.
+  - A request whose `keyid` is not a `did:sage` DID is refused before its body is
+    read, and with `-trusted` also one of another agent.
+  - An answer of the upstream that is over the limit, breaks off or takes too long
+    is a signed 502 or 504, with a line in the log.
+  - `serve` connects to the upstream directly, whatever `HTTP_PROXY` says, and logs
+    a warning for plain HTTP to another computer. The log has no query of the URL.
 
   Flags that changed:
 
   | Flag | Now |
   |---|---|
-  | `-network` | required; a JSON file with the chain, the registry and the nodes, as for `sage-did`, instead of the name of a preset |
+  | `-network` | required; a JSON file with the chain, the registry and the nodes, as for `sage-did`, instead of the name of a preset; only your user may read it |
   | `-did`, `-storage-dir` | required; `-storage-dir` is the encrypted key store of `sage-crypto` |
   | `-key-id` | the name of the key in the store, if the DID has several |
   | `-trusted`, `$SAGE_TRUSTED_AGENTS` | same format; narrows the registry to these agents and keys instead of taking its place |
@@ -46,7 +65,10 @@
   | `-listen` | `serve`: another address than a loopback one needs `-tls-cert`; `client`: loopback only |
   | `-passphrase-file` | new, required |
   | `-origin` (`serve`) | new, required; replaces `-authority` and has the scheme too |
-  | `-tls-cert`, `-tls-key` (`serve`) | new |
+  | `-tls-cert`, `-tls-key` (`serve`) | new; only your user may read the key |
+  | `-upstream` | `http` or `https` only |
+  | `-max-body` | new; the maximum bytes of a body, default and at most 16777216 |
+  | `-max-connections` | new; default 256 |
   | `-unsigned-headers` | new; default `Accept,Mcp-Protocol-Version,Mcp-Session-Id` |
   | `-key`, `-key-format` | gone; `sage-crypto import` puts a JWK or PEM file into the store |
   | `-keyid` | gone; it is always the DID |
@@ -57,17 +79,26 @@
   A flag that is gone is an error that says what to do, as is an argument that is
   not a flag.
 
+  `sage-crypto import` takes Ed25519 and secp256k1 keys. P-256 and RSA keys cannot
+  be converted. It refuses an old secp256k1 file in which `d`, `x` or `y` is
+  shorter than 32 bytes, because SAGE up to version 1.5.2 left out zero bytes at
+  the start; the README says how to repair it.
+
   Library packages:
   - `resolve`: `KeyResolver`, `Cached`, `DIDOptions` and
     `Static.ResolvePublicKey` are gone, and a resolver is a `did.KeyResolver` of
     the core. `Static` no longer resolves; `Static.Restrict` narrows a resolver.
     `Static.Add` takes a `did.DID` and a `crypto.PublicKey` of the core.
     `NewCached` and `NewDID` have other parameters. `ParseDID`, `LoadNetwork`,
-    `CheckKey`, `Traced` and `ErrKey` are new.
+    `CheckKey`, `Traced`, `ErrKey` and `Static.Has` are new. `LoadNetwork` refuses a
+    file that others can read.
   - `keyfile`: `Load` returns a `crypto.Signer` of the core. `Source` has
     `StorageDir`, `DID`, `KeyID` and `PassphraseFile`; `File` and `Format` are
     gone, as are the functions `Signer`, `Algorithm` and `KeyID`.
-  - `verify`: `Options` has `Agent`, `Origin`, `Plaintext` and `UnsignedHeaders`
-    instead of its old fields. `Middleware` and `ReverseProxy` also return an error.
+  - `verify`: `Options` has `Agent`, `Origin`, `Plaintext`, `UnsignedHeaders`,
+    `Trusted` and `Timeout` instead of its old fields. `Middleware` and
+    `ReverseProxy` also return an error. `DefaultTimeout` is new.
   - `sign`: `Transport` and `Components` are gone; use `httpwire.NewTransport` of
     the core. `ForwardProxy` takes `Options` and also returns an error.
+- The toolchain is go1.26.12, and CI runs `govulncheck` for every change and once a
+  week.
