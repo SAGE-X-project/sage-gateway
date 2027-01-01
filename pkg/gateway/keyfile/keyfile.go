@@ -1,110 +1,86 @@
-// Package keyfile loads an agent's signing key from the files written by
-// sage-crypto (JWK or PEM, optionally wrapped in the sage-crypto envelope)
-// or from a sage file key storage directory.
+// Package keyfile opens an agent's signing key in the encrypted key store of
+// sage-crypto. Plain key files (JWK or PEM) are not read: `sage-crypto import`
+// puts such a key into the store.
 package keyfile
 
 import (
-	"crypto"
-	"encoding/json"
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"runtime"
 
-	sagecrypto "github.com/sage-x-project/sage/pkg/agent/crypto"
-	"github.com/sage-x-project/sage/pkg/agent/crypto/formats"
-	"github.com/sage-x-project/sage/pkg/agent/crypto/keys"
-	"github.com/sage-x-project/sage/pkg/agent/crypto/storage"
+	"github.com/sage-x-project/sage/adapters/keystore/file"
+	"github.com/sage-x-project/sage/core/crypto"
+	"github.com/sage-x-project/sage/core/did"
+	"github.com/sage-x-project/sage/core/secret"
 )
 
-// Source says where the key comes from. Exactly one of File or
-// StorageDir+KeyID must be set.
+// maxPassphraseBytes is the limit of sage-crypto.
+const maxPassphraseBytes = 1024
+
+// Source says where the key is. Only KeyID is optional.
 type Source struct {
-	File       string // path to a JWK or PEM file
-	Format     string // "jwk" (default) or "pem"
-	StorageDir string // sage file key storage directory
-	KeyID      string // key id inside StorageDir
+	StorageDir     string  // directory of the key store (sage-crypto --keys)
+	DID            did.DID // agent whose signing key it is
+	KeyID          string  // name of the key, if the DID has several (sage-crypto --name)
+	PassphraseFile string  // file whose first line is the passphrase of the key
 }
 
-type wrapper struct {
-	PrivateKey json.RawMessage `json:"private_key"`
-}
-
-// Load returns the key pair described by src.
-func Load(src Source) (sagecrypto.KeyPair, error) {
-	if src.StorageDir != "" && src.KeyID != "" {
-		store, err := storage.NewFileKeyStorage(src.StorageDir)
-		if err != nil {
-			return nil, fmt.Errorf("open key storage: %w", err)
-		}
-		return store.Load(src.KeyID)
+// Load returns the signing key described by src. The store refuses a directory
+// or a file that other users can read.
+func Load(src Source) (crypto.Signer, error) {
+	if src.StorageDir == "" || src.PassphraseFile == "" || src.DID.IsZero() {
+		return nil, errors.New("no key source: set StorageDir, DID and PassphraseFile")
 	}
-	if src.File == "" {
-		return nil, fmt.Errorf("no key source: set File (with Format) or StorageDir and KeyID")
+	if _, err := os.Stat(src.StorageDir); err != nil { // file.Open would make the directory
+		return nil, fmt.Errorf("open key storage: %w", err)
 	}
-	data, err := os.ReadFile(src.File) // #nosec G304 -- path supplied by the operator
+	store, err := file.Open(src.StorageDir)
 	if err != nil {
-		return nil, fmt.Errorf("read key file: %w", err)
+		return nil, fmt.Errorf("open key storage %s: %w", src.StorageDir, err)
 	}
-	var importer sagecrypto.KeyImporter
-	var format sagecrypto.KeyFormat
-	switch src.Format {
-	case "", "jwk":
-		importer, format = formats.NewJWKImporter(), sagecrypto.KeyFormatJWK
-		var w wrapper
-		if json.Unmarshal(data, &w) == nil && len(w.PrivateKey) > 0 {
-			data = w.PrivateKey
-		}
-	case "pem":
-		importer, format = formats.NewPEMImporter(), sagecrypto.KeyFormatPEM
-	default:
-		return nil, fmt.Errorf("unsupported key format %q (jwk or pem)", src.Format)
-	}
-	kp, err := importer.Import(data, format)
+	passphrase, err := readPassphrase(src.PassphraseFile)
 	if err != nil {
-		return nil, fmt.Errorf("import %s key from %s: %w", format, src.File, err)
+		return nil, fmt.Errorf("passphrase file %s: %w", src.PassphraseFile, err)
 	}
-	return kp, nil
-}
-
-// Signer returns the private key as a crypto.Signer and the RFC 9421
-// algorithm identifier SAGE uses for it.
-func Signer(kp sagecrypto.KeyPair) (crypto.Signer, string, error) {
-	signer, ok := kp.PrivateKey().(crypto.Signer)
-	if !ok {
-		return nil, "", fmt.Errorf("key type %s is not a signing key", kp.Type())
+	defer passphrase.Destroy()
+	signer, err := store.Signer(file.ID{DID: src.DID, Role: file.RoleSigning, Name: src.KeyID}, passphrase)
+	if errors.Is(err, file.ErrNotFound) {
+		return nil, fmt.Errorf("signing key %q of %s in %s: %w; make one with `sage-crypto generate`, or convert a JWK or PEM file with `sage-crypto import %s --in FILE --format jwk`",
+			src.KeyID, src.DID, src.StorageDir, err, src.DID)
 	}
-	alg, err := Algorithm(kp)
 	if err != nil {
-		return nil, "", err
+		return nil, fmt.Errorf("signing key %q of %s in %s: %w", src.KeyID, src.DID, src.StorageDir, err)
 	}
-	return signer, alg, nil
+	return signer, nil
 }
 
-// Algorithm maps the key type to the RFC 9421 alg parameter (sage-spec §1.3).
-func Algorithm(kp sagecrypto.KeyPair) (string, error) {
-	switch kp.Type() {
-	case sagecrypto.KeyTypeEd25519:
-		return "ed25519", nil
-	case sagecrypto.KeyTypeSecp256k1:
-		return "es256k", nil
-	case sagecrypto.KeyTypeP256:
-		return "ecdsa-p256-sha256", nil
-	case sagecrypto.KeyTypeRSA:
-		return "rsa-pss-sha256", nil
+// readPassphrase returns the first line of the file path.
+func readPassphrase(path string) (secret.Bytes, error) {
+	f, err := os.Open(path) // #nosec G304 -- path supplied by the operator
+	if err != nil {
+		return secret.Bytes{}, err
 	}
-	return "", fmt.Errorf("no RFC 9421 algorithm for key type %s", kp.Type())
-}
-
-// KeyID returns keys.KeyID of the public key, for logging.
-func KeyID(kp sagecrypto.KeyPair) string {
-	return keys.KeyID(publicBytes(kp))
-}
-
-func publicBytes(kp sagecrypto.KeyPair) []byte {
-	if b, ok := kp.PublicKey().([]byte); ok {
-		return b
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return secret.Bytes{}, err
 	}
-	if s, ok := kp.PublicKey().(interface{ Bytes() []byte }); ok {
-		return s.Bytes()
+	// The mode says nothing about access to a pipe, nor on Windows.
+	if info.Mode().IsRegular() && info.Mode().Perm()&0o077 != 0 && runtime.GOOS != "windows" {
+		return secret.Bytes{}, errors.New("other users can read it; use chmod 600")
 	}
-	return nil
+	raw, err := io.ReadAll(io.LimitReader(f, maxPassphraseBytes+2))
+	defer clear(raw)
+	if err != nil {
+		return secret.Bytes{}, err
+	}
+	line, _, _ := bytes.Cut(raw, []byte("\n"))
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	if len(line) > maxPassphraseBytes {
+		return secret.Bytes{}, fmt.Errorf("the passphrase is longer than %d bytes", maxPassphraseBytes)
+	}
+	return secret.From(line), nil // the store refuses an empty one
 }
