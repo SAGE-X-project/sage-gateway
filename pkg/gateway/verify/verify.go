@@ -138,6 +138,9 @@ func ReverseProxy(upstream *url.URL, o Options) http.Handler {
 		// The upstream must not see the caller's signature headers as its own.
 		pr.Out.Header.Del("Signature")
 		pr.Out.Header.Del("Signature-Input")
+		// The proxy has removed the headers that the caller's Connection header
+		// names; the one of Middleware is not the caller's to remove.
+		pr.Out.Header.Set(HeaderVerifiedDID, pr.In.Header.Get(HeaderVerifiedDID))
 	}}
 	return Middleware(proxy, o)
 }
