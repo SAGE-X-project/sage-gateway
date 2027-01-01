@@ -137,12 +137,13 @@ func (w *world) fill(t *testing.T, maxBody int) []net.Conn {
 		}
 		strangers = append(strangers, c)
 	}
-	for range 50 { // until the gateway has read what they sent
-		if a := send(t, w.origin, w.large(t, 1<<20)); a.status != http.StatusOK {
-			w.events.Take()
-			w.calls.Store(0)
+	// A large request before the gateway has read all of it would compete with
+	// them for the room, and the one that gives up first could be a stranger.
+	for range 1000 {
+		if verify.RoomTaken(w.server.Config.Handler) == len(strangers)*verify.RoomOf(maxBody-1) {
 			return strangers
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("there is still room")
 	return nil
