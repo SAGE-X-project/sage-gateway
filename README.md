@@ -108,8 +108,11 @@ The upstream gets the headers that the signature covers, those of
 `-unsigned-headers` (by default the ones that MCP needs: `Accept`,
 `Mcp-Protocol-Version` and `Mcp-Session-Id`), and `X-SAGE-Verified-DID`, on
 which it may authorise. All other headers are removed. Do not trust the value of
-a header in `-unsigned-headers`: anyone on the way can change it. Nothing but the
-gateway may be able to reach the upstream.
+a header in `-unsigned-headers`: anyone on the way can change it. A header that
+the signature covers is still only the agent's own claim, so the upstream must not
+take `Remote-User`, `X-Real-Ip`, `X_Forwarded_For` and the like as if a proxy had
+set them; only `X-SAGE-Verified-DID` is verified. Nothing but the gateway may be
+able to reach the upstream.
 
 Some things do not reach the upstream as they were sent:
 
@@ -138,10 +141,10 @@ that you accept:
 export SAGE_TRUSTED_AGENTS="did:sage:ethereum:0x1111…=<hex public key>;did=hexkey"
 ```
 
-Or use `-trusted`. Then any other agent is refused before its body and the
-registry are read, and a listed one is refused when the registry has another key
-for it. The table narrows the registry and does not replace it. `sage-crypto
-show DID` prints the public key.
+Or use `-trusted`. Then a request that names another agent is refused before its
+body and the registry are read, and a listed agent is refused when the registry
+has another key for it. The table narrows the registry and does not replace it.
+`sage-crypto show DID` prints the public key.
 
 ### Limits
 
@@ -154,27 +157,35 @@ show DID` prints the public key.
   also the most). An event stream in answer to `GET` is refused with 405, as MCP
   provides for a server without one. An event stream that ends, in answer to
   `POST`, works.
-- **Time.** The upstream has 100 seconds for its whole answer, counted from when
-  the request came. Then the sender gets a 504. An answer that breaks off or is
-  over `-max-body` is a 502. All of these are signed.
+- **Time.** A request has to arrive within 60 seconds, otherwise it gets the 401.
+  The upstream has 100 seconds for its whole answer, counted from when the request
+  came. Then the sender gets a 504. An answer that breaks off or is over
+  `-max-body` is a 502. Both are signed.
 - **Connections.** `-max-connections` (256) are served at the same time; others
   wait until one ends. There is no HTTP/2, so each connection is one request at a
   time.
 - **Memory.** A body has to be read before its signature can be checked, so
-  strangers can make the gateway hold some. All request bodies together have room
-  for 8 of `-max-body`, and so have all answers of the upstream. The first 64 KiB
-  of each body are not counted, so small messages still pass when large ones use
-  up the room. A large one waits for 2 seconds, and then the sender gets `503`
-  with `Retry-After`. If there is no room for a request, that 503 is not signed,
-  because the gateway does not know yet who asks, and `client` makes a 502 of it.
-  While a body is read, it takes about twice its size, so plan for about 600 MiB
+  strangers can make the gateway hold some. All request bodies together have
+  room for 8 of `-max-body`, and so have all answers of the upstream. The first
+  64 KiB of each body are not counted, so small messages still pass when large
+  ones use up the room. A large one waits for 1 to 3 seconds whenever there is
+  no room. Then a request gets the same 401 as every other refusal, and the log
+  says `no room for the body now`; the sender can send it again. When more than
+  8 requests of 16 MiB come together, expect some to be refused. For an answer
+  of the upstream without room, the sender gets a signed `503` with
+  `Retry-After`. An agent of the registry that does not read its large answers
+  can cause that 503 for the large answers of others, for up to 120 seconds.
+  While a body is read, it takes about twice its size, so plan for about 800 MiB
   with the default, or choose a smaller `-max-body` if your tools allow it.
 - **10,000 requests of one agent and 100,000 of all agents** within about 6
   minutes. More are refused until older nonces expire.
-- **No rate limit.** Each unknown DID costs a read of the registry, and one
-  sender can take all connections. Limit both for each address in front of the
-  gateway, or use `-trusted`, which helps with the first and keeps bodies of
-  strangers out.
+- **No rate limit.** One sender can take all connections and the room for bodies,
+  and each unknown DID costs a read of the registry. A public listener needs a
+  limit for each address in front of the gateway. `-trusted` does not replace that
+  limit. It stops reads of the registry for other DIDs, and bodies under a name
+  that is not listed. But it compares only the DID in `keyid`, which nobody has
+  verified yet: whoever writes a listed DID there can send a body, and is refused
+  only after that. The time until the answer shows whether a DID is listed.
 
 What it does not do (yet): capability or scope checks, session (HPKE)
 establishment, stdio MCP bridging. See "Roadmap".
@@ -218,7 +229,9 @@ on this computer could reach it as well, so `client` answers 403 to a request if
 
 `curl` and the HTTP clients of Node.js, Bun and Python send neither of the last
 two. A name of your own for this computer, in the hosts file or in a container
-network, does not work in the URL: use `localhost` or `127.0.0.1`.
+network, does not work in the URL: use `localhost` or `127.0.0.1`. An old browser
+without `Sec-Fetch-Site` can still cause a signed `GET` without an `Origin`, for
+example for an image; the page cannot read the answer.
 
 Recipes for specific clients: [`docs/recipes/`](docs/recipes/).
 

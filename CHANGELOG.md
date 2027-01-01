@@ -42,10 +42,11 @@
     it. `client` does not send one (415), because its signature does not cover the
     header. An answer with one is a failure (502) in both modes.
   - The number of connections, the bytes of all bodies held at the same time and
-    the time for the upstream are limited. When there is no room for a large body,
-    the answer is 503 with `Retry-After`. There is no HTTP/2.
+    the time for the upstream are limited. A large request without room gets the
+    same 401 as every other refusal. For a large answer of the upstream without
+    room, the sender gets a signed 503 with `Retry-After`. There is no HTTP/2.
   - A request whose `keyid` is not a `did:sage` DID is refused before its body is
-    read, and with `-trusted` also one of another agent.
+    read, and with `-trusted` also one that names another agent.
   - An answer of the upstream that is over the limit, breaks off or takes too long
     is a signed 502 or 504, with a line in the log.
   - `serve` connects to the upstream directly, whatever `HTTP_PROXY` says, and logs
