@@ -7,7 +7,7 @@ toolchain go1.26.8
 require (
 	github.com/ethereum/go-ethereum v1.17.12
 	github.com/google/uuid v1.6.0
-	github.com/sage-x-project/sage v1.5.3-0.20261231172543-72b6793851ea
+	github.com/sage-x-project/sage v1.5.3-0.20270101003956-3a65bad378c6
 )
 
 require (

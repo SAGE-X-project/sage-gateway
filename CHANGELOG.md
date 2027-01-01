@@ -7,7 +7,7 @@
   proxy with optional response verification); library packages `keyfile`,
   `resolve` (static table, registry-backed resolver, TTL cache), `verify`
   and `sign`; recipes for Claude Code, Codex and Hermes.
-- `sage` is raised from the version of 2026-09-12 to the one of 2026-12-31:
+- `sage` is raised from the version of 2026-09-12 to the one of 2027-01-01:
   - A malformed `Signature` or `Signature-Input` header is answered with 401.
     Before, some of them made the handler panic, so the sender got no answer.
   - A message that covers a component twice is refused (RFC 9421, section 2.5).
