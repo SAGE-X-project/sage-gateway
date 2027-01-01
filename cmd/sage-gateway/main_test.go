@@ -12,7 +12,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
-	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -84,36 +83,29 @@ func (s *setup) args(agent string, more ...string) []string {
 }
 
 // start serves srv on l until the test ends.
-func start(t *testing.T, srv *http.Server, l net.Listener) {
+func start(t *testing.T, srv *server, l *net.TCPListener) {
 	t.Helper()
-	go func() { _ = srv.Serve(l) }()
+	go func() { _ = srv.serve(l) }()
 	t.Cleanup(func() { _ = srv.Close() })
 }
 
-func listen(t *testing.T) net.Listener {
+func listen(t *testing.T) *net.TCPListener {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return l
 }
 
-func captureLog(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var log bytes.Buffer
-	before := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
-	t.Cleanup(func() { slog.SetDefault(before) })
-	return &log
-}
-
 // Both modes, with the flags of the README.
 func TestServeAndClient(t *testing.T) {
 	log := captureLog(t)
 	s := newSetup(t)
+	received := make(chan http.Header, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, r.Header.Get("X-SAGE-Verified-DID")+" "+r.Header.Get("Accept")+" "+r.Header.Get("X-Other"))
+		received <- r.Header
+		_, _ = io.WriteString(w, "done")
 	}))
 	defer upstream.Close()
 	l := listen(t)
@@ -158,8 +150,11 @@ func TestServeAndClient(t *testing.T) {
 		t.Errorf("the log does not have the reason and the address: %s", log)
 	}
 	s.clock.Advance(time.Minute + time.Second)
-	if status, body := get(); status != http.StatusOK || body != alice+" text/plain " {
-		t.Errorf("%d %q", status, body)
+	if status, body := get(); status != http.StatusOK || body != "done" {
+		t.Fatalf("%d %q: %s", status, body, log)
+	}
+	if h := <-received; h.Get("X-SAGE-Verified-DID") != alice || h.Get("Accept") != "text/plain" || h.Get("X-Other") != "" {
+		t.Errorf("the upstream got %v", h)
 	}
 	// The registry has another key now than the one that -trusted names.
 	s.registry.Add(t, alice, gatewaytest.Key(t, 9))
@@ -214,8 +209,7 @@ func TestServeTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := listen(t)
-	go func() { _ = server.ServeTLS(l, "", "") }()
-	defer func() { _ = server.Close() }()
+	start(t, server, l)
 	c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
 	resp, err := c.Get("https://" + l.Addr().String())
 	if err != nil {
@@ -243,7 +237,7 @@ func TestRefusedFlags(t *testing.T) {
 	cert, _, _ := certificate(t)
 	serveArgs := s.args(bob, "-upstream", "http://127.0.0.1:1", "-origin", "https://mcp.example.com")
 	clientArgs := s.args(alice, "-upstream", "https://mcp.example.com", "-peer-did", bob)
-	type start func(context.Context, []string, source) (*http.Server, error)
+	type start func(context.Context, []string, source) (*server, error)
 	if _, err := newServe(ctx, serveArgs, s.source); err != nil {
 		t.Fatal(err)
 	}
@@ -268,6 +262,10 @@ func TestRefusedFlags(t *testing.T) {
 		{both, "-key-id=other", "sage-crypto import"},
 		{both, "-cache-ttl=5m1s", "at most 5m"},
 		{both, "-cache-ttl=0s", "at most 5m"},
+		{both, "-max-body=16777217", "-max-body"},
+		{both, "-max-body=0", "-max-body"},
+		{both, "-max-connections=0", "-max-connections"},
+		{both, "-upstream=ftp://127.0.0.1", "http or https"},
 		{both, "-unsigned-headers=a b", "-unsigned-headers"},
 		{both, "-trusted=" + alice, "-trusted"},
 		{both, "-did=did:sage:ethereum:0x3", "signing key"},
