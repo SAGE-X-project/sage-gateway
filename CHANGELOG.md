@@ -35,7 +35,8 @@
     and answers 403. It does not pass on informational answers (1xx).
   - The upstream never gets headers about the connection (`Connection`, `Upgrade`,
     `TE` and the like), nor a second spelling of `X-SAGE-DID` or
-    `X-SAGE-Verified-DID`.
+    `X-SAGE-Verified-DID`. It always gets `X-SAGE-Verified-DID`, whatever the
+    headers of the caller say.
   - A path with a `..` segment is answered with 400.
   - `serve` takes a request with `Content-Encoding` only if the signature covers
     it. `client` does not send one (415), because its signature does not cover the
