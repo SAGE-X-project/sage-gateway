@@ -121,7 +121,8 @@ func reportPanic(h http.Handler) http.Handler {
 				return
 			}
 			if err, ok := v.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
-				slog.Error("panic in a request", "value", obs.Unverified(fmt.Sprint(v)).String(), "stack", string(debug.Stack()))
+				value := obs.Unverified(fmt.Sprint(v)) // it can quote the request
+				slog.Error("panic in a request", slog.Group("panic", "value", value.String(), "unverified", value.Unverified()), "stack", string(debug.Stack()))
 			}
 			panic(http.ErrAbortHandler)
 		}()

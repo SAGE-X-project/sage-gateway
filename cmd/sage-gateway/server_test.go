@@ -125,6 +125,53 @@ func TestConnectionLimit(t *testing.T) {
 	}
 }
 
+// Both modes take the limit from their flag.
+func TestMaxConnections(t *testing.T) {
+	s := newSetup(t)
+	for name, c := range map[string]struct {
+		start func(context.Context, []string, source) (*server, error)
+		args  []string
+	}{
+		"serve":  {newServe, s.args(bob, "-upstream", "http://127.0.0.1:1", "-origin", "https://mcp.example.com")},
+		"client": {newClient, s.args(alice, "-upstream", "https://mcp.example.com", "-peer-did", bob)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, err := c.start(ctx, append(c.args, "-max-connections", "1"), s.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := listen(t)
+			start(t, srv, l)
+			first := dial(t, l.Addr().String(), "")
+			second := dial(t, l.Addr().String(), get)
+			if got := within(t, second, 300*time.Millisecond); got != "" {
+				t.Errorf("the second connection got %q", got)
+			}
+			_ = first.Close()
+			if got := within(t, second, 10*time.Second); !strings.HasPrefix(got, "HTTP/1.1 40") {
+				t.Errorf("after the first has left: %q", got)
+			}
+		})
+	}
+}
+
+// A request that does not arrive in time gets the answer to every refused one.
+func TestLateBody(t *testing.T) {
+	s := newSetup(t)
+	srv, err := newServe(ctx, s.args(bob, "-upstream", "http://127.0.0.1:1", "-origin", "https://mcp.example.com"), s.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.ReadTimeout = 300 * time.Millisecond
+	l := listen(t)
+	start(t, srv, l)
+	c := dial(t, l.Addr().String(), "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\nSignature-Input: sig1=(\"@method\");keyid=\""+alice+"\"\r\nSignature: sig1=:AQID:\r\n\r\nhalf")
+	got := within(t, c, 10*time.Second)
+	if !strings.HasPrefix(got, "HTTP/1.1 401 ") || !strings.HasSuffix(got, "\r\n\r\nauthentication failed") {
+		t.Errorf("%q", got)
+	}
+}
+
 // A server stops although all places are taken and the next Accept waits.
 func TestListenerCloses(t *testing.T) {
 	l := limit(listen(t), 1)
@@ -238,7 +285,7 @@ func TestPanic(t *testing.T) {
 	if got := within(t, dial(t, addr, get), 10*time.Second); got != "" {
 		t.Errorf("%q", got)
 	}
-	if line := log.wait(t, "panic in a request"); !strings.Contains(line, "TestPanic") || !strings.Contains(line, "zzz") || strings.Contains(log.String(), strings.Repeat("z", 300)) {
+	if line := log.wait(t, "panic in a request"); !strings.Contains(line, "TestPanic") || !strings.Contains(line, "zzz") || !strings.Contains(line, "panic.unverified=true") || strings.Contains(log.String(), strings.Repeat("z", 300)) {
 		t.Errorf("the log has %q", line)
 	}
 }
