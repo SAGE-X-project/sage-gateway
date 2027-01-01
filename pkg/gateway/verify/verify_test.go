@@ -90,6 +90,47 @@ func TestSignedRequestPassesAndResponseIsVerified(t *testing.T) {
 	_ = gwURL
 }
 
+// The upstream authorises by the verified DID, so it gets that header whatever
+// the request says about its own headers.
+func TestVerifiedDIDReachesTheUpstream(t *testing.T) {
+	pubA, privA := newKey(t)
+	trusted, err := resolve.ParseStatic(didA + "=" + hex.EncodeToString(pubA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, headers := range map[string]map[string]string{
+		"none":                 {},
+		"another DID":          {verify.HeaderVerifiedDID: didB},
+		"named by Connection":  {"Connection": verify.HeaderVerifiedDID},
+		"named in lower case":  {"Connection": "keep-alive, " + strings.ToLower(verify.HeaderVerifiedDID)},
+		"another DID and name": {"Connection": verify.HeaderVerifiedDID, verify.HeaderVerifiedDID: didB},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var saw []string
+			up := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				saw = r.Header.Values(verify.HeaderVerifiedDID)
+			}))
+			defer up.Close()
+			upURL, _ := url.Parse(up.URL)
+			gw := httptest.NewServer(verify.ReverseProxy(upURL, verify.Options{Resolver: trusted}))
+			defer gw.Close()
+			req, _ := http.NewRequest(http.MethodPost, gw.URL+"/mcp", strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			for k, v := range headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := (&http.Client{Transport: &sign.Transport{Signer: privA, DID: didA, Algorithm: "ed25519"}}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || len(saw) != 1 || saw[0] != didA {
+				t.Fatalf("status %d, upstream saw %q", resp.StatusCode, saw)
+			}
+		})
+	}
+}
+
 func TestUnsignedUnknownAndReplayedRequestsAreRejected(t *testing.T) {
 	pubA, privA := newKey(t)
 	_, privC := newKey(t)

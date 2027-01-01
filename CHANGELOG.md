@@ -7,6 +7,8 @@
   proxy with optional response verification); library packages `keyfile`,
   `resolve` (static table, registry-backed resolver, TTL cache), `verify`
   and `sign`; recipes for Claude Code, Codex and Hermes.
+- The upstream always gets `X-SAGE-Verified-DID`, also when the caller's
+  `Connection` header names it.
 - `sage` is raised from the version of 2026-09-12 to the one of 2027-01-01:
   - A malformed `Signature` or `Signature-Input` header is answered with 401.
     Before, some of them made the handler panic, so the sender got no answer.
