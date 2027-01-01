@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -239,9 +240,150 @@ func TestCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil))
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status %d", rec.Code)
+	local := httptest.NewServer(h)
+	defer local.Close()
+	w.local = local.URL
+	if status, _, _ := w.post(t); status != http.StatusBadGateway {
+		t.Errorf("status %d", status)
+	}
+}
+
+// raw sends text to the gateway and returns all that comes back.
+func (w *world) raw(t *testing.T, text string) string {
+	t.Helper()
+	c, err := net.Dial("tcp", strings.TrimPrefix(w.local, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := io.WriteString(c, text); err != nil {
+		t.Fatal(err)
+	}
+	all, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(all)
+}
+
+// A web page can send requests to this computer, and with a name of its own that
+// leads here it can also read the answers. It must not act as the agent.
+func TestWebPages(t *testing.T) {
+	w := newWorld(t)
+	calls := 0
+	bob := w.answers(t, gatewaytest.Bob, gatewaytest.Key(t, 2), "done")
+	w.peer = func(rw http.ResponseWriter, r *http.Request) { calls++; bob.ServeHTTP(rw, r) }
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(w.local, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		host, header string
+		ok           bool
+	}{
+		{"127.0.0.1:" + port, "", true},
+		{"localhost:" + port, "", true},
+		{"LOCALHOST:" + port, "", true},
+		{"[::1]:" + port, "", true},
+		{"127.0.0.1:" + port, "Origin: http://127.0.0.1:" + port, true},
+		{"127.0.0.1:" + port, "Origin: http://localhost:" + port + "\r\nSec-Fetch-Site: same-origin", true},
+		{"127.0.0.1:" + port, "Sec-Fetch-Site: none", true},
+
+		{"attacker.example:" + port, "", false},
+		{"attacker.example:" + port, "Sec-Fetch-Site: same-origin", false},
+		{"localhost.attacker.example:" + port, "", false},
+		{"10.0.0.1:" + port, "", false},
+		{"127.0.0.1:1", "", false},
+		{"127.0.0.1", "", false},
+		{"", "", false},
+		{"127.0.0.1:" + port, "Origin: http://attacker.example", false},
+		{"127.0.0.1:" + port, "Origin: http://attacker.example:" + port, false},
+		{"127.0.0.1:" + port, "Origin: http://127.0.0.1:1", false},
+		{"127.0.0.1:" + port, "Origin: https://127.0.0.1:" + port, false},
+		{"127.0.0.1:" + port, "Origin: null", false},
+		{"127.0.0.1:" + port, "Origin:", false},
+		{"127.0.0.1:" + port, "Origin: http://127.0.0.1:" + port + "\r\nOrigin: http://attacker.example", false},
+		{"127.0.0.1:" + port, "Sec-Fetch-Site: cross-site", false},
+		{"127.0.0.1:" + port, "Sec-Fetch-Site: same-site", false},
+	} {
+		calls = 0
+		if c.header != "" {
+			c.header += "\r\n"
+		}
+		got := w.raw(t, "POST /mcp HTTP/1.1\r\nHost: "+c.host+"\r\n"+c.header+"Content-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
+		status := "HTTP/1.1 403 "
+		if c.ok {
+			status = "HTTP/1.1 200 "
+		}
+		if !strings.HasPrefix(got, status) || (calls == 1) != c.ok {
+			t.Errorf("Host %q, %q: %d calls of the peer, %.60q", c.host, c.header, calls, got)
+		}
+		if ev := w.events.Take(); !c.ok && (len(ev) != 1 || ev[0].Outcome != obs.OutcomeDiagnostic || !ev[0].Detail.Unverified()) {
+			t.Errorf("Host %q, %q: events %+v", c.host, c.header, ev)
+		}
+	}
+}
+
+// A status below 200 has no signature.
+func TestInformationalAnswers(t *testing.T) {
+	w := newWorld(t)
+	bob := w.answers(t, gatewaytest.Bob, gatewaytest.Key(t, 2), "done")
+	w.peer = func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("X-Injected", "1")
+		rw.WriteHeader(http.StatusEarlyHints)
+		rw.Header().Del("X-Injected")
+		bob.ServeHTTP(rw, r)
+	}
+	host := strings.TrimPrefix(w.local, "http://")
+	got := w.raw(t, "GET / HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n")
+	if !strings.HasPrefix(got, "HTTP/1.1 200 ") || !strings.HasSuffix(got, "done") || strings.Contains(got, "Injected") {
+		t.Errorf("the client got %q", got)
+	}
+}
+
+// No signature of the core covers Content-Encoding, so a body is sent and taken
+// without one.
+func TestContentEncoding(t *testing.T) {
+	w := newWorld(t)
+	calls, asked := 0, "nothing"
+	bob := w.answers(t, gatewaytest.Bob, gatewaytest.Key(t, 2), "packed")
+	w.peer = changed(bob, func(rec *httptest.ResponseRecorder) string {
+		calls++
+		rec.Header()["Content-Encoding"] = []string{"identity", "br"}
+		return rec.Body.String()
+	})
+	post := func(header, value string) (int, string) {
+		t.Helper()
+		r, err := http.NewRequestWithContext(context.Background(), http.MethodPost, w.local+"/mcp", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set(header, value)
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(body)
+	}
+	if status, _ := post("Content-Encoding", "br"); status != http.StatusUnsupportedMediaType || calls != 0 {
+		t.Errorf("an encoded request: %d, %d calls of the peer", status, calls)
+	}
+	if status, body := post("Accept-Encoding", "br"); status != http.StatusBadGateway || body != "" || calls != 1 {
+		t.Errorf("an encoded answer: %d %q, %d calls of the peer", status, body, calls)
+	}
+	if ev := w.events.Take(); len(ev) != 1 || !strings.Contains(ev[0].Detail.String(), "Content-Encoding") {
+		t.Errorf("events %+v", ev)
+	}
+	w.peer = func(rw http.ResponseWriter, r *http.Request) {
+		asked = r.Header.Get("Accept-Encoding")
+		bob.ServeHTTP(rw, r)
+	}
+	if status, body := post("Accept-Encoding", "br"); status != http.StatusOK || body != "packed" || asked != "" {
+		t.Errorf("%d %q, asked for %q", status, body, asked)
 	}
 }
