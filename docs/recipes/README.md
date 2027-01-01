@@ -2,8 +2,9 @@
 
 Each recipe shows how to put a client that speaks plain HTTP behind
 `sage-gateway client`, and an MCP server behind `sage-gateway serve`.
-They assume two keys made with `sage-crypto generate` and the DIDs of both
-agents. The recipes are configuration only; nothing in the clients changes.
+They assume that both agents are in the registry, with keys made by
+`sage-crypto generate`, and a network file (see the [README](../../README.md)).
+The recipes are configuration only; nothing in the clients changes.
 
 | Recipe | Client |
 |---|---|
