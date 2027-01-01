@@ -9,4 +9,4 @@ url = "http://127.0.0.1:8080/mcp"
 ```
 
 Start `sage-gateway client` before Codex; the gateway signs each request
-with the agent key and verifies signed responses when `-peer-did` is set.
+with the agent key and returns only responses that `-peer-did` signed.
