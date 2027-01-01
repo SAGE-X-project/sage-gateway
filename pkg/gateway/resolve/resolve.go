@@ -120,6 +120,12 @@ func (s *Static) Len() int {
 	return len(s.keys)
 }
 
+// Has reports whether the table has an entry for d.
+func (s *Static) Has(d did.DID) bool {
+	_, ok := s.key(d)
+	return ok
+}
+
 func (s *Static) key(d did.DID) (crypto.PublicKey, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

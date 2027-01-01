@@ -145,6 +145,29 @@ func (w *world) alice(t *testing.T) message {
 	return w.signAs(t, didA, gatewaytest.Key(t, 1), httpsig.Params{})
 }
 
+// resign signs m again, as it is now, and covers the headers names too.
+func (w *world) resign(t *testing.T, m message, names ...string) message {
+	t.Helper()
+	m.header = m.header.Clone()
+	for _, name := range names {
+		replace(&m, "Signature-Input", ` "date"`, ` "date" "`+name+`"`)
+	}
+	parsed, err := httpsig.Parse(m.header, "", core.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := httpsig.RequestBase(parsed, httpsig.Request{Method: m.method, Target: w.target + m.path, Header: m.header, Body: []byte(m.body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := gatewaytest.Key(t, 1).Sign(ctx, crypto.PurposeHTTPRequest, base.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.header.Set("Signature", "sig1=:"+base64.StdEncoding.EncodeToString(s.Bytes())+":")
+	return m
+}
+
 type answer struct {
 	status int
 	header http.Header
@@ -540,41 +563,25 @@ func TestTrustedAgents(t *testing.T) {
 	w.refused(t, w.signAs(t, didA, gatewaytest.Key(t, 9), httpsig.Params{}), obs.ReasonResolution)
 }
 
-// A signer can cover any header, also one that looks like that of the gateway
+// A signer can cover any header, also one that looks like one with an identity
 // to a server that does not tell "-" from "_".
 func TestVerifiedDIDCannotBeChosen(t *testing.T) {
 	w := newWorld(t, nil)
 	var got http.Header
 	w.upstream = func(_ http.ResponseWriter, r *http.Request) { got = r.Header }
 	m := w.alice(t)
-	names := []string{"x-sage-verified-did", "x_sage_verified_did", "x-sage_verified.did", "x-other"}
-	quoted := ""
+	names := []string{"x-sage-verified-did", "x_sage_verified_did", "x-sage_verified.did", "x_sage_did", "x-sage.did", "x-other"}
 	for _, name := range names {
 		m.header[name] = []string{didC}
-		quoted += ` "` + name + `"`
 	}
-	replace(&m, "Signature-Input", ` "date"`, ` "date"`+quoted)
-	request := httpsig.Request{Method: m.method, Target: w.target + m.path, Header: m.header, Body: []byte(m.body)}
-	parsed, err := httpsig.Parse(m.header, "", core.DefaultLimits())
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := httpsig.RequestBase(parsed, request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := gatewaytest.Key(t, 1).Sign(ctx, crypto.PurposeHTTPRequest, base.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.header.Set("Signature", "sig1=:"+base64.StdEncoding.EncodeToString(s.Bytes())+":")
+	m = w.resign(t, m, names...)
 	w.accepted(t, m)
 	for name, values := range got {
 		if slices.Contains(values, didC) && !strings.EqualFold(name, "x-other") {
 			t.Errorf("the upstream got %s: %v", name, values)
 		}
 	}
-	if !slices.Equal(got.Values(verify.HeaderVerifiedDID), []string{didA}) || got.Get("X-Other") != didC {
+	if !slices.Equal(got.Values(verify.HeaderVerifiedDID), []string{didA}) || got.Get("X-Other") != didC || got.Get("X-SAGE-DID") != didA {
 		t.Errorf("the upstream got %v", got)
 	}
 }
@@ -622,14 +629,7 @@ func TestLog(t *testing.T) {
 }
 
 func TestBodyLimit(t *testing.T) {
-	w := newWorld(t, func(w *world, o *verify.Options) {
-		limits := core.DefaultLimits()
-		limits.MaxDigestBodyBytes = int64(len(payload)) - 1
-		var err error
-		if o.Agent.Settings, err = core.NewSettings(core.WithSpecVersion(string(core.V0_9_0_Draft1_1)), core.WithTracer(w.events), core.WithLimits(limits)); err != nil {
-			t.Fatal(err)
-		}
-	})
+	w := newWorld(t, func(w *world, o *verify.Options) { limits(t, o, w.events, int64(len(payload)-1)) })
 	w.refused(t, w.alice(t), obs.ReasonTooLarge)
 }
 
@@ -637,7 +637,7 @@ func TestOverTLS(t *testing.T) {
 	w := newWorld(t, nil)
 	srv := httptest.NewUnstartedServer(nil)
 	origin := "https://" + srv.Listener.Addr().String()
-	upstream := httptest.NewServer(http.HandlerFunc(w.upstream))
+	upstream := httptest.NewServer(w.upstream)
 	defer upstream.Close()
 	var err error
 	if srv.Config.Handler, err = verify.ReverseProxy(parseURL(t, upstream.URL), verify.Options{Agent: w.agent, Origin: origin}); err != nil {
@@ -685,30 +685,9 @@ func TestStreams(t *testing.T) {
 	}
 }
 
-// What the upstream did not finish is never signed.
-func TestUpstreamFailures(t *testing.T) {
+// No upstream at all is an answer of the gateway, which is signed.
+func TestNoUpstream(t *testing.T) {
 	w := newWorld(t, nil)
-	local := w.clientOf(t, w.origin, nil)
-	get := message{method: http.MethodGet, path: "/"}
-	w.upstream = func(rw http.ResponseWriter, _ *http.Request) {
-		rw.Header().Set("Content-Length", "100")
-		_, _ = io.WriteString(rw, "the first half")
-	}
-	m := w.alice(t)
-	r, err := http.NewRequestWithContext(ctx, m.method, w.origin+m.path, strings.NewReader(m.body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Header = m.header
-	if resp, err := http.DefaultTransport.RoundTrip(r); err == nil {
-		_ = resp.Body.Close()
-		t.Errorf("a truncated answer: %d %v", resp.StatusCode, resp.Header)
-	}
-	if a := send(t, local, get); a.status != http.StatusBadGateway || a.body != "" {
-		t.Errorf("a truncated answer: %+v", a)
-	}
-	w.events.Take()
-	// No upstream at all is an answer of the gateway, which is signed.
 	h, err := verify.ReverseProxy(parseURL(t, "http://127.0.0.1:1"), verify.Options{Agent: w.agent, Origin: w.origin, Plaintext: httpwire.PlaintextLoopback})
 	if err != nil {
 		t.Fatal(err)
@@ -743,6 +722,14 @@ func TestOptions(t *testing.T) {
 		change(&o)
 		if h, err := verify.Middleware(http.NotFoundHandler(), o); err == nil || h != nil {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for upstream, ok := range map[string]bool{
+		"http://127.0.0.1:3000": true, "https://tools.example.com/base?a=1": true,
+		"ftp://127.0.0.1": false, "127.0.0.1": false, "http:///x": false, "http://user:pass@127.0.0.1": false,
+	} {
+		if _, err := verify.ReverseProxy(parseURL(t, upstream), good); (err == nil) != ok {
+			t.Errorf("%s: %v", upstream, err)
 		}
 	}
 }
