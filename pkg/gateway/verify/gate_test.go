@@ -1,6 +1,7 @@
 package verify_test
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
@@ -121,13 +122,13 @@ func TestKeyIDBeforeTheBody(t *testing.T) {
 	}
 }
 
-// The bodies of strangers are in memory before their signature is checked. They
-// have a common limit. When they reach it, small requests still pass and large
-// ones are told to come again, which they can with the same signature.
-func TestBodiesAtOnce(t *testing.T) {
-	const maxBody = 2 << 20
-	w := newWorld(t, func(w *world, o *verify.Options) { limits(t, o, w.events, maxBody) })
-	nobody := w.signAs(t, "did:sage:ethereum:0x4444444444444444444444444444444444444444", gatewaytest.Key(t, 4), httpsig.Params{})
+const didNobody = "did:sage:ethereum:0x4444444444444444444444444444444444444444"
+
+// fill lets strangers use up the room for bodies, as far as a body of 1 MiB does
+// not fit any more. They stay until their connections are closed.
+func (w *world) fill(t *testing.T, maxBody int) []net.Conn {
+	t.Helper()
+	nobody := w.signAs(t, didNobody, gatewaytest.Key(t, 4), httpsig.Params{})
 	var strangers []net.Conn
 	for range 8 {
 		c := w.begin(t, nobody, maxBody)
@@ -136,40 +137,137 @@ func TestBodiesAtOnce(t *testing.T) {
 		}
 		strangers = append(strangers, c)
 	}
-	var m message
-	var a answer
 	for range 50 { // until the gateway has read what they sent
-		m = w.large(t, 1<<20)
-		if a = send(t, w.origin, m); a.status != http.StatusOK {
-			break
+		if a := send(t, w.origin, w.large(t, 1<<20)); a.status != http.StatusOK {
+			w.events.Take()
+			w.calls.Store(0)
+			return strangers
 		}
 	}
-	if a.status != http.StatusServiceUnavailable || a.header.Get("Retry-After") == "" || a.header.Get("WWW-Authenticate") != "" || a.body != "" {
-		t.Fatalf("a large request: %+v", a)
-	}
+	t.Fatal("there is still room")
+	return nil
+}
+
+// The bodies of strangers are in memory before their signature is checked. They
+// have a common limit. When they reach it, small requests still pass, and a large
+// one gets the answer to every refused request (E03-17). The log has the reason.
+func TestBodiesAtOnce(t *testing.T) {
+	const maxBody = 2 << 20
+	w := newWorld(t, func(w *world, o *verify.Options) { limits(t, o, w.events, maxBody) })
+	strangers := w.fill(t, maxBody)
+	m := w.large(t, 1<<20)
+	a := send(t, w.origin, m)
 	ev := w.events.Take()
-	for what, ok := range map[string]func(obs.Event) bool{
-		"the reason": func(e obs.Event) bool { return e.Reason == obs.ReasonTooLarge },
-		"the answer": func(e obs.Event) bool {
-			return e.Outcome == obs.OutcomeDiagnostic && strings.Contains(e.Detail.String(), "503")
-		},
-	} {
-		if !slices.ContainsFunc(ev, ok) {
-			t.Errorf("no event has %s: %+v", what, ev)
-		}
+	if a.status != http.StatusUnauthorized || a.header.Get("Retry-After") != "" || a.body != "authentication failed" {
+		t.Errorf("a large request: %+v", a)
 	}
-	w.calls.Store(0)
+	if len(ev) != 1 || ev[0].Reason != obs.ReasonTooLarge || !strings.Contains(ev[0].Detail.String(), "no room") {
+		t.Errorf("events %+v", ev)
+	}
 	w.accepted(t, w.alice(t))
 	for _, c := range strangers {
 		_ = c.Close()
 	}
-	for range 50 {
-		if a = send(t, w.origin, m); a.status != http.StatusServiceUnavailable {
-			break
+	for range 50 { // with the same signature
+		if a = send(t, w.origin, m); a.status == http.StatusOK {
+			return
 		}
 	}
-	if a.status != http.StatusOK {
-		t.Errorf("the large request after the strangers left: %+v", a)
+	t.Errorf("the large request after the strangers left: %+v", a)
+}
+
+// A stranger cannot reserve much more room than it has sent bytes for.
+func TestBodiesThatStop(t *testing.T) {
+	const maxBody = 2 << 20
+	w := newWorld(t, func(w *world, o *verify.Options) { limits(t, o, w.events, maxBody) })
+	nobody := w.signAs(t, didNobody, gatewaytest.Key(t, 4), httpsig.Params{})
+	for range 32 {
+		if _, err := w.begin(t, nobody, maxBody).Write(make([]byte, 64<<10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // until the gateway waits for the rest
+	w.accepted(t, w.large(t, 1<<20))
+}
+
+// Not a byte of the answer before the handler says which check failed (E03-17).
+func TestOneAnswer(t *testing.T) {
+	const maxBody = 2 << 20
+	w := newWorld(t, func(w *world, o *verify.Options) {
+		limits(t, o, w.events, maxBody)
+		o.Trusted = func(d did.DID) bool { return d.String() != didC }
+	})
+	raw := func(m message, length int) string {
+		t.Helper()
+		c := w.begin(t, m, length)
+		if _, err := io.WriteString(c, m.body); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.SplitAfter(string(got), "\r\n")
+		return strings.Join(slices.DeleteFunc(lines, func(l string) bool { return strings.HasPrefix(l, "Date:") }), "")
+	}
+	const want = "HTTP/1.1 401 Unauthorized\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n" +
+		"Www-Authenticate: Signature realm=\"sage-gateway\"\r\nContent-Length: 21\r\n\r\nauthentication failed"
+	replayed := w.alice(t)
+	w.accepted(t, replayed)
+	change := func(name, value string) message {
+		m := w.alice(t)
+		m.header.Set(name, value)
+		return m
+	}
+	short := w.alice(t)
+	short.body = payload[1:]
+	for name, c := range map[string]struct {
+		m      message
+		length int
+		reason obs.Reason
+	}{
+		"malformed":     {change("Signature", "x"), len(payload), obs.ReasonMalformed},
+		"no keyid":      {change("Signature-Input", `sig1=("@method")`), len(payload), obs.ReasonParameters},
+		"not trusted":   {w.signAs(t, didC, gatewaytest.Key(t, 3), httpsig.Params{}), len(payload), obs.ReasonResolution},
+		"not covered":   {change("Content-Encoding", "gzip"), len(payload), obs.ReasonCoverage},
+		"too large":     {w.alice(t), maxBody + 1, obs.ReasonTooLarge},
+		"unknown agent": {w.signAs(t, didNobody, gatewaytest.Key(t, 4), httpsig.Params{}), len(payload), obs.ReasonResolution},
+		"another key":   {w.signAs(t, didA, gatewaytest.Key(t, 4), httpsig.Params{}), len(payload), obs.ReasonSignature},
+		"another body":  {short, len(payload) - 1, obs.ReasonDigest},
+		"replayed":      {replayed, len(payload), obs.ReasonReplay},
+	} {
+		if got := raw(c.m, c.length); got != want {
+			t.Errorf("%s: %q", name, got)
+		}
+		if got := w.events.Rejections(); !slices.Equal(got, []obs.Reason{c.reason}) {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	m := w.large(t, 1<<20)
+	w.fill(t, maxBody)
+	m.body = m.body[:600<<10] // more than there is room for; the answer comes before the rest
+	if got := raw(m, 1<<20); got != want {
+		t.Errorf("no room: %q", got)
+	}
+}
+
+// The time for the upstream counts from when the request came, also when its body
+// takes long.
+func TestTimeoutFromArrival(t *testing.T) {
+	w := newWorld(t, func(_ *world, o *verify.Options) { o.Timeout = 300 * time.Millisecond })
+	m := w.alice(t)
+	c := w.begin(t, m, len(m.body))
+	time.Sleep(600 * time.Millisecond)
+	if _, err := io.WriteString(c, m.body); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if n := w.calls.Load(); resp.StatusCode != http.StatusGatewayTimeout || resp.Header.Get("Signature") == "" || n != 0 {
+		t.Errorf("%d %v, %d calls of the upstream", resp.StatusCode, resp.Header, n)
 	}
 }
 

@@ -49,8 +49,8 @@ type Options struct {
 // Middleware returns a handler that verifies each request, calls next and signs
 // its response. Every failure before next is answered with the same 401; the
 // reason goes to the tracer only. The request and the response are held in
-// memory, so next cannot stream. When the requests of that moment leave no room
-// for a body, the answer is 503 with Retry-After.
+// memory, so next cannot stream. All bodies held at the same time have a limit;
+// one without room is such a failure too.
 //
 // The number of connections is up to the http.Server.
 func Middleware(next http.Handler, o Options) (http.Handler, error) {

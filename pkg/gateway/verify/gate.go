@@ -2,7 +2,6 @@ package verify
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -21,13 +20,13 @@ type gate struct {
 	endpoint          http.Handler
 	settings          core.Settings
 	trusted           func(did.DID) bool
-	requests, answers budget
+	requests, answers *budget
 }
 
 // exchange is what the gate and the handler behind the endpoint share.
 type exchange struct {
 	arrived time.Time
-	answers budget
+	answers *budget
 	answer  *heldBody // of the upstream, if there is one
 }
 
@@ -40,7 +39,7 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x := &exchange{arrived: time.Now(), answers: g.answers}
-	body := g.requests.hold(ctx, r.Body)
+	body := g.requests.hold(ctx, r.Body, errNoRoom)
 	defer func() {
 		body.release()
 		if x.answer != nil {
@@ -49,11 +48,13 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	r = r.WithContext(context.WithValue(ctx, exchangeKey{}, x))
 	r.Body = body
-	g.endpoint.ServeHTTP(&busyAnswer{ResponseWriter: w, body: body}, r)
-	if body.full {
-		g.settings.Trace(ctx, obs.Event{Outcome: obs.OutcomeDiagnostic, Stage: obs.StageRead, Detail: obs.Known(errBudget.Error() + "; answered with 503")})
-	}
+	g.endpoint.ServeHTTP(w, r)
 }
+
+// errNoRoom refuses a request for whose body there is no room. To the sender it
+// is like any other refusal, because the size of a message is one of the checks
+// before the handler (E03-17). The endpoint reports it.
+var errNoRoom error = core.Reject(obs.ReasonTooLarge, obs.Known("no room for the body now: "+errBudget.Error()))
 
 // check refuses a request before its body is read. It leaves one that the
 // endpoint refuses by its headers to the endpoint, which also reports it.
@@ -82,40 +83,11 @@ func (g *gate) check(r *http.Request) error {
 
 // refuse reports the refusal as the core does.
 func (g *gate) refuse(ctx context.Context, keyid string, reason obs.Reason, detail string) error {
-	err := core.Reject(reason, obs.Known(detail))
-	var rejection *core.Rejection
-	if errors.As(err, &rejection) {
-		e := rejection.Event(g.settings.Spec())
-		e.Subject = obs.Unverified(keyid)
-		g.settings.Trace(ctx, e)
-	}
-	return err
-}
-
-// busyAnswer makes a 503 of the 401 that the endpoint answers when it cannot
-// read a body for which there is no room. Nothing is wrong with the request.
-type busyAnswer struct {
-	http.ResponseWriter
-	body *heldBody
-}
-
-func (b *busyAnswer) WriteHeader(status int) {
-	if b.body.full {
-		h := b.Header()
-		clear(h)
-		h.Set("Retry-After", retryAfter)
-		h.Set("Cache-Control", "no-store")
-		h.Set("Connection", "close")
-		status = http.StatusServiceUnavailable
-	}
-	b.ResponseWriter.WriteHeader(status)
-}
-
-func (b *busyAnswer) Write(p []byte) (int, error) {
-	if b.body.full {
-		return len(p), nil
-	}
-	return b.ResponseWriter.Write(p)
+	rejection := core.Reject(reason, obs.Known(detail))
+	e := rejection.Event(g.settings.Spec())
+	e.Subject = obs.Unverified(keyid)
+	g.settings.Trace(ctx, e)
+	return rejection
 }
 
 // setVerifiedDID makes agentDID the only value that the upstream can take for

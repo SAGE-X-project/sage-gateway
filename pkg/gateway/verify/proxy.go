@@ -24,8 +24,8 @@ import (
 // DefaultTimeout is the time for an exchange with the upstream.
 const DefaultTimeout = 100 * time.Second
 
-// retryAfter is the Retry-After value, in seconds, of an answer when there is no
-// room for a body.
+// retryAfter is the Retry-After value, in seconds, when there is no room for the
+// answer of the upstream.
 const retryAfter = "5"
 
 // Why an answer of the upstream is not used.
@@ -136,7 +136,7 @@ func holdAnswer(resp *http.Response, limit int64) error {
 	if !ok {
 		return errors.New("no exchange")
 	}
-	x.answer = x.answers.hold(ctx, resp.Body)
+	x.answer = x.answers.hold(ctx, resp.Body, errBudget)
 	data, err := io.ReadAll(io.LimitReader(x.answer, limit+1))
 	if err == nil && int64(len(data)) > limit {
 		err = errTooLarge
