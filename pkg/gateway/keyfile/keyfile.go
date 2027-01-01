@@ -9,12 +9,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 
 	"github.com/sage-x-project/sage/adapters/keystore/file"
 	"github.com/sage-x-project/sage/core/crypto"
 	"github.com/sage-x-project/sage/core/did"
 	"github.com/sage-x-project/sage/core/secret"
+
+	"github.com/sage-x-project/sage-gateway/internal/private"
 )
 
 // maxPassphraseBytes is the limit of sage-crypto.
@@ -59,19 +60,11 @@ func Load(src Source) (crypto.Signer, error) {
 
 // readPassphrase returns the first line of the file path.
 func readPassphrase(path string) (secret.Bytes, error) {
-	f, err := os.Open(path) // #nosec G304 -- path supplied by the operator
+	f, err := private.Open(path)
 	if err != nil {
 		return secret.Bytes{}, err
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return secret.Bytes{}, err
-	}
-	// The mode says nothing about access to a pipe, nor on Windows.
-	if info.Mode().IsRegular() && info.Mode().Perm()&0o077 != 0 && runtime.GOOS != "windows" {
-		return secret.Bytes{}, errors.New("other users can read it; use chmod 600")
-	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxPassphraseBytes+2))
 	defer clear(raw)
 	if err != nil {

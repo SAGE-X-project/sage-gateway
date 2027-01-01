@@ -5,11 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/sage-x-project/sage/adapters/registry/ethereum"
+
+	"github.com/sage-x-project/sage-gateway/internal/private"
 )
 
 const maxNetworkFileBytes = 64 << 10
@@ -28,9 +29,10 @@ type networkFile struct {
 // nodes. It is the one that sage-did takes. NewDID checks the values and refuses
 // a file that leaves one of the three out.
 //
-// The URL of a node often holds an access key, so no error quotes the file.
+// The URL of a node often holds an access key, so no other user may read the
+// file, and no error quotes it.
 func LoadNetwork(path string) (ethereum.Config, error) {
-	f, err := os.Open(path) // #nosec G304 -- path supplied by the operator
+	f, err := private.Open(path)
 	if err != nil {
 		return ethereum.Config{}, fmt.Errorf("network file: %w", err)
 	}
